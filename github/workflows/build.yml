@@ -1,0 +1,166 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/sawti/app
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.sawti.app'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.sawti.app'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <queries><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent></queries>
+            <application android:label="SayIt" android:icon="@android:drawable/ic_btn_speak_now"
+                android:supportsRtl="true" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/sawti/app/MainActivity.java <<'EOF'
+          package com.sawti.app;
+
+          import android.app.Activity;
+          import android.content.ContentValues;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.MediaStore;
+          import android.speech.tts.TextToSpeech;
+          import android.speech.tts.UtteranceProgressListener;
+          import android.view.Gravity;
+          import android.widget.*;
+          import java.io.File;
+          import java.io.OutputStream;
+          import java.nio.file.Files;
+          import java.util.Locale;
+
+          public class MainActivity extends Activity {
+              private TextToSpeech tts;
+              private EditText input;
+              private TextView status;
+              private SeekBar speed, pitch;
+              private LinearLayout root;
+              private File temp;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(48, 48, 48, 48);
+                  label("SayIt").setTextSize(30);
+                  input = new EditText(this);
+                  input.setHint("اكتب النص هنا");
+                  input.setGravity(Gravity.TOP | Gravity.START);
+                  root.addView(input, new LinearLayout.LayoutParams(-1, 0, 1));
+                  label("السرعة");
+                  speed = slider();
+                  label("حدة الصوت");
+                  pitch = slider();
+                  button("استمع").setOnClickListener(v -> speak(false));
+                  button("إيقاف").setOnClickListener(v -> tts.stop());
+                  button("حفظ الملف الصوتي").setOnClickListener(v -> speak(true));
+                  status = label("");
+                  setContentView(root);
+                  tts = new TextToSpeech(this, r -> {
+                      if (r != TextToSpeech.SUCCESS) status.setText("لا يوجد محرك نطق");
+                  });
+                  tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                      @Override public void onStart(String id) {}
+                      @Override public void onDone(String id) {
+                          if (id.equals("save")) runOnUiThread(() -> export());
+                      }
+                      @Override public void onError(String id) {
+                          runOnUiThread(() -> status.setText("تعذر توليد الصوت"));
+                      }
+                  });
+              }
+
+              private void speak(boolean toFile) {
+                  String text = input.getText().toString().trim();
+                  if (text.isEmpty()) { status.setText("اكتب نصًا أولًا"); return; }
+                  if (text.length() > 3900) { status.setText("النص طويل جدًا"); return; }
+                  Locale locale = text.matches("(?s).*[\\u0600-\\u06FF].*") ? new Locale("ar") : Locale.US;
+                  if (tts.setLanguage(locale) < TextToSpeech.LANG_AVAILABLE) {
+                      status.setText("نزّل صوت اللغة من إعدادات الهاتف");
+                      return;
+                  }
+                  tts.setSpeechRate((speed.getProgress() + 50) / 100f);
+                  tts.setPitch((pitch.getProgress() + 50) / 100f);
+                  status.setText(toFile ? "جارٍ الحفظ…" : "");
+                  if (toFile) {
+                      temp = new File(getCacheDir(), "speech.wav");
+                      tts.synthesizeToFile(text, null, temp, "save");
+                  } else {
+                      tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "play");
+                  }
+              }
+
+              private void export() {
+                  ContentValues values = new ContentValues();
+                  values.put("_display_name", "sayit_" + System.currentTimeMillis() + ".wav");
+                  values.put("mime_type", "audio/wav");
+                  try {
+                      Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                      try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                          Files.copy(temp.toPath(), out);
+                      }
+                      status.setText("حُفظ في التنزيلات");
+                  } catch (Exception e) {
+                      status.setText("تعذر الحفظ");
+                  }
+              }
+
+              private TextView label(String text) {
+                  TextView t = new TextView(this);
+                  t.setText(text);
+                  root.addView(t);
+                  return t;
+              }
+
+              private SeekBar slider() {
+                  SeekBar s = new SeekBar(this);
+                  s.setMax(150);
+                  s.setProgress(50);
+                  root.addView(s);
+                  return s;
+              }
+
+              private Button button(String text) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  root.addView(b);
+                  return b;
+              }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: SayIt-apk, path: app/build/outputs/apk/debug/app-debug.apk }
